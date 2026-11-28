@@ -9,6 +9,8 @@ param(
     [Parameter(Mandatory)]
     [pscredential] $Credential,
 
+    [switch] $UseAI,
+
     [Parameter(Mandatory, ParameterSetName = 'Live')]
     [switch] $Live,
 
@@ -24,6 +26,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$triageTimer = [System.Diagnostics.Stopwatch]::StartNew()
 $issue = & (Join-Path $PSScriptRoot 'Get-JiraDescription.ps1') -SiteUrl $SiteUrl -IssueKey $IssueKey -Credential $Credential
 
 $result = [ordered] @{
@@ -31,6 +34,7 @@ $result = [ordered] @{
     NextCheck = 'NeedsReview'
     Reason = 'The description does not identify exactly one of the expected verified facts.'
     Mode = 'Plan'
+    DecisionSource = 'Rules'
     Evidence = $null
 }
 
@@ -53,6 +57,49 @@ if ($membershipVerified -xor $roleVerified) {
         $result.NextCheck = 'EntraGroupMembership'
         $result.Reason = 'The ticket already verifies the container role assignment.'
     }
+}
+
+elseif ($UseAI -and -not ($membershipVerified -and $roleVerified) -and $evidence.Count -le 1) {
+    $result.DecisionSource = 'AIUnavailable'
+    $result.Reason = 'On-device AI could not evaluate this ticket. Route to an analyst.'
+    $helper = Join-Path $PSScriptRoot '.build/ExtractVerifiedFact'
+    if ($IsMacOS -and (Test-Path -LiteralPath $helper -PathType Leaf)) {
+        try {
+            $json = $issue.Description | & $helper
+            if ($LASTEXITCODE -ne 0) { throw 'Model unavailable.' }
+            $finding = $json | ConvertFrom-Json
+            $result.DecisionSource = 'OnDeviceAI'
+            $result.Reason = 'The model did not identify one verified fact with a supporting quote.'
+            $membership = ([string] $finding.membership).Trim()
+            $role = ([string] $finding.role).Trim()
+            if ([bool] $membership -xor [bool] $role) {
+                $quote = if ($membership) { $membership } else { $role }
+                $mentionsRole = $quote -match '\bStorage Blob Data Reader\b'
+                $supported = if ($membership) {
+                    -not $mentionsRole -and $quote -match '\b(member(ship)?|roster|listed|belongs?)\b'
+                } else {
+                    $mentionsRole -and $quote -match '\bcontainer\b'
+                }
+                $uncertain = $quote -match "\b(not|never|no|might|should|probably|assume[ds]?|pending|removed|revoked|unverified|yet)\b|n['’]t\b"
+                if ($supported -and -not $uncertain -and $issue.Description.Contains($quote)) {
+                    $result.NextCheck = if ($membership) { 'ContainerRoleAssignment' } else { 'EntraGroupMembership' }
+                    $result.Reason = 'The model identified a verified fact in the quoted ticket text.'
+                    $result.EvidenceQuote = $quote
+                }
+            }
+        }
+        catch {
+            $result.NextCheck = 'NeedsReview'
+            $result.DecisionSource = 'AIUnavailable'
+            $result.Reason = 'On-device AI could not evaluate this ticket. Route to an analyst.'
+        }
+    }
+}
+
+$result.DecisionAtUtc = [datetime]::UtcNow.ToString('o')
+$result.TriageSeconds = $triageTimer.Elapsed.TotalSeconds
+if ($issue.Created) {
+    $result.JiraCreatedAtUtc = ([datetimeoffset] $issue.Created).UtcDateTime.ToString('o')
 }
 
 if (-not $Live -or $result.NextCheck -eq 'NeedsReview') {

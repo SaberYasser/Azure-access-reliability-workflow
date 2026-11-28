@@ -28,10 +28,11 @@ function Get-DescriptionText($Node) {
 $site = $SiteUrl.GetLeftPart([System.UriPartial]::Authority)
 $tenant = Invoke-RestMethod -Uri "$site/_edge/tenant_info"
 $cloudId = [guid] $tenant.cloudId
-$uri = "https://api.atlassian.com/ex/jira/$cloudId/rest/api/3/issue/${IssueKey}?fields=description"
+$uri = "https://api.atlassian.com/ex/jira/$cloudId/rest/api/3/issue/${IssueKey}?fields=description,created"
 $issue = Invoke-RestMethod -Uri $uri -Authentication Basic -Credential $Credential
 
 [pscustomobject] @{
     Key = $issue.key
+    Created = $issue.fields.created
     Description = Get-DescriptionText $issue.fields.description
 }

@@ -1,29 +1,38 @@
 # Azure Access Reliability Workflow
 
-A Jira-driven PowerShell workflow that diagnoses denied Azure Blob reads with targeted, read-only permission checks.
+When a user can sign in to Azure but cannot download a blob, the next check depends on what support already knows. This PowerShell workflow reads the Jira handoff, uses optional on-device AI to interpret free-text notes, and runs a targeted permission check so the next engineer can pick up where the last one stopped.
 
-## How v0.1 works
+## Support triage SLO
 
-PowerShell reads the Jira ticket’s Description through the Jira Cloud REST API. It uses the fact recorded under `Already verified:` to choose one Azure CLI diagnostic or return `NeedsReview` when the evidence is inconclusive. An engineer makes any permission change and retries the download using the same Microsoft Entra test account.
+The project’s service-level objective (SLO) is to select the correct next step within 60 seconds of starting triage on at least 90% of tickets. That can mean running a diagnostic or asking an engineer to review inconclusive evidence.
 
-| Jira case | Already verified | Diagnostic selected | Repair |
-| --- | --- | --- | --- |
-| AZ403-1 | User belonged to the reader group | Check the group’s Storage Blob Data Reader assignment at the container and inherited scopes | Assign the reader role at the container scope |
-| AZ403-2 | Reader role was assigned to the group at the container | Check the user’s Entra group membership | Add the user back to the group |
+**Rules alone met the objective on 4 of 6 synthetic Jira tickets (67%). With AI, 5 of 6 met it (83%).** The additional ticket described a user found on the group roster in ordinary prose. Across three runs, the workflow selected the storage permission check in 0.78–2.63 seconds, saving the analyst one manual routing decision per six-ticket replay. One actionable ticket still went to review, leaving the 90% target unmet. [Timing and replay method](evidence/triage-slo.md)
 
-## Live evidence
+## Two Azure incidents, one symptom
 
+### AZ403-1 · Check the storage permission
 
-![PowerShell reading the Jira description for AZ403-1](evidence/jira-incident-input.png)
+The ticket confirmed that the user belonged to the reader group. Did that group have permission to read the container? The workflow checked for **Storage Blob Data Reader** at the container and inherited scopes. The repair was to assign the role at the container.
 
+![Jira description identifying the denied download and the fact already checked](evidence/jira-incident-input.png)
 
-![Two live runs showing the selected check and its Azure result](evidence/live-diagnostic-output.png)
+### AZ403-2 · Check the user in the Azure portal
 
-The output reflects Azure state at query time. See [the AZ403-2 denial and successful retry](evidence/blob-read-recovery.md) for the before-and-after download evidence.
+This ticket already confirmed the group's storage permission. I opened the group in **Microsoft Entra ID** and checked its **Direct members** tab. The selected row shows the account whose download had failed.
+
+![Azure portal showing 403 Lab Reader as a direct member of Azure403-Blob-Readers](evidence/azure-portal-direct-members.png)
+
+To verify recovery after restoring membership, I signed in as that user and downloaded the same file. [Before-and-after download evidence](evidence/blob-read-recovery.md)
+
+### What PowerShell checked live
+
+Each Jira ticket triggered one read-only Azure CLI query. The timestamps show when PowerShell observed the permissions.
+
+![Live results for the container role assignment and Entra membership checks](evidence/live-diagnostic-output.png)
 
 ## Run it
 
-Use PowerShell 7, Azure CLI signed in to the target tenant with read access to role assignments and group membership, and a Jira API token scoped to `read:jira-work`. Run from the repository root and replace the example values.
+Use PowerShell 7 and a Jira API token scoped to `read:jira-work`. Run the following from the repository root.
 
 ```powershell
 $email = Read-Host 'Jira email'
@@ -37,7 +46,15 @@ $jira = @{
 ./Invoke-Azure403Diagnosis.ps1 @jira
 ```
 
-To run the selected check and return live evidence, supply the Azure scope and Entra object IDs.
+The default selector reads the ticket's `Already verified:` entry. To interpret free-text notes, build the optional helper on an Apple Intelligence–enabled Mac with Swift command-line tools and the macOS 27 SDK. The model selects supporting sentences on the device. PowerShell checks the quote and chooses between two predefined diagnostics or human review.
+
+```powershell
+New-Item -ItemType Directory -Force .build | Out-Null
+swiftc triage/ExtractVerifiedFact.swift -o .build/ExtractVerifiedFact
+./Invoke-Azure403Diagnosis.ps1 @jira -UseAI
+```
+
+For a live query, sign in to Azure CLI with read access to role assignments and group membership. Supply the Azure identifiers independently of the ticket. The engineer makes any permission change.
 
 ```powershell
 $target = @{
@@ -46,9 +63,9 @@ $target = @{
     UserObjectId   = '<user-object-id>'
 }
 
-./Invoke-Azure403Diagnosis.ps1 @jira -Live @target | ConvertTo-Json -Depth 5
+./Invoke-Azure403Diagnosis.ps1 @jira -UseAI -Live @target | ConvertTo-Json -Depth 5
 ```
 
-## Next phase
+## Next phase · Verify group membership with Microsoft Graph
 
-Add direct Microsoft Graph queries for identity evidence.
+For tickets like AZ403-2, the next version will answer **“Is the user who received the denial listed directly in the group that can read this container?”** It will look up the group's direct members, match the user's Entra ID, and record the result and check time alongside the Jira key. A second engineer can then see what was verified without reopening the portal. [Microsoft Graph group members API](https://learn.microsoft.com/en-us/graph/api/group-list-members?view=graph-rest-1.0)
